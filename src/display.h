@@ -10,7 +10,6 @@ void displayPresent();
 // (screen pixels); the LCD keeps everything else from before. Without a call, a present sends the whole screen.
 struct DisplayRect { int16_t x, y, w, h; };
 void displaySetRegions(int top, const DisplayRect* rects, int n);
-bool displayTearSync();                 // frames go out in step with the panel's refresh (it answered at start)
 
 // A full-resolution overlay drawn over the doubled world: 320 x 240 native RGB565, 0 = transparent.
 uint16_t* overlayBuffer();
@@ -23,10 +22,7 @@ void overlayAllRows();                 // (after overlayEnable(true)) composite 
 void compositeRow(int y, uint16_t* out320);
 // While saving to SD (it shares the SPI bus with the LCD) hold the bus: waits for the LCD push to finish.
 void displayHoldBus();
-void displayBusPins();                 // the LCD's clock and data back on the IO MUX (after the SD card's setup): 80 MHz needs it
 void displayReleaseBus();
-// At start, after the SD card's setup: find settings that carry 80 MHz to the LCD exactly (else run it at 40 MHz)
-void displayLinkTrain();
 void displaySplash();                  // the boot splash, straight to the LCD (until the first frame)
 // tests: the whole screen as each pipeline would send it (byte-swapped RGB565)
 void displayDebugLegacy(uint16_t* out320x240);

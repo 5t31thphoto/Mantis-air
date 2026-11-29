@@ -120,7 +120,6 @@ void setup() {
     seed ^= (uint32_t)esp_random();
 #endif
     storageInit();
-    displayLinkTrain();                                 // (after the card's setup: the bus as the game uses it)
     progressInit();
     radioLoadClips();
     if ((g_prog.radio & 0x80) && !(g_prog.radio & 0x60)) {
