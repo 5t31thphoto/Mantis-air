@@ -25,6 +25,9 @@ void compositeRow(int y, uint16_t* out320);
 void displayHoldBus();
 void displayBusPins();                 // the LCD's clock and data back on the IO MUX (after the SD card's setup): 80 MHz needs it
 void displayReleaseBus();
+// At start, after the SD card's setup: find settings that carry 80 MHz to the LCD exactly (else run it at 40 MHz)
+void displayLinkTrain();
+void displaySplash();                  // the boot splash, straight to the LCD (until the first frame)
 // tests: the whole screen as each pipeline would send it (byte-swapped RGB565)
 void displayDebugLegacy(uint16_t* out320x240);
 void displayDebugStream(uint16_t* out320x240);

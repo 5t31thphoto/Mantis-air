@@ -2896,11 +2896,13 @@ static void drawHud() {
         if (v.crates > 0) { snprintf(st, sizeof st, "CRATES %d", v.crates); hudText(3, y, st, P_AMBER); y += 7; }
         if (v.hull >= 0.f && v.hull < 0.99f) { snprintf(st, sizeof st, "HULL %d%%", (int)(v.hull * 100.f)); hudText(3, y, st, v.hull < 0.35f ? P_HUD_R : P_AMBER); }
     }
-    if (v.stall > 0.5f && ((int)(s_t * 6.f) & 1)) hudText(W / 2 - font3Width("STALL", 2) / 2, cock ? 52 : 40, "STALL", P_HUD_R, 2);
-    if (v.hangarA > 0.05f) hudText(W / 2 - font3Width("MANTIS AERO") / 2, cock ? 46 : 34, "MANTIS AERO", P_HUD_A);
-    if (v.msg && v.msgA > 0.05f) {
-        hudText(W / 2 - font3Width(v.msg) / 2, 30, v.msg, P_HUD_W);
-        if (v.sub) hudText(W / 2 - font3Width(v.sub) / 2, 38, v.sub, P_HUD_A);
+    if (!cock) {                                                 // (in the cockpit these go on top of its art: cockpit.cpp)
+        if (v.stall > 0.5f && ((int)(s_t * 6.f) & 1)) hudText(W / 2 - font3Width("STALL", 2) / 2, 40, "STALL", P_HUD_R, 2);
+        if (v.hangarA > 0.05f) hudText(W / 2 - font3Width("MANTIS AERO") / 2, 34, "MANTIS AERO", P_HUD_A);
+        if (v.msg && v.msgA > 0.05f) {
+            hudText(W / 2 - font3Width(v.msg) / 2, 30, v.msg, P_HUD_W);
+            if (v.sub) hudText(W / 2 - font3Width(v.sub) / 2, 38, v.sub, P_HUD_A);
+        }
     }
     if (cock) cockpitDraw(v, s_cockLight, s_t, s_wayRel, s_wayOn);   // the panel, its instruments, the frame's hardware
     if (v.showFps) { snprintf(t, sizeof t, "%d", v.fps); hudText(2, cock ? 40 : H - 30, t, P_HUD_G); if (g_memNote) hudText(2, cock ? 47 : H - 37, g_memNote, g_memNote[4] == 'O' ? P_HUD_G : P_HUD_R); }

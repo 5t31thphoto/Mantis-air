@@ -109,6 +109,7 @@ void setup() {
     audioBegin();
     displayInit();
     M5.Display.setRotation(1);
+    displaySplash();                                    // (before the backlight: no flash of whatever the LCD held)
     M5.Display.setBrightness(110);
     if (M5.Imu.isEnabled()) {
         M5.Imu.loadOffsetFromNVS();
@@ -119,6 +120,7 @@ void setup() {
     seed ^= (uint32_t)esp_random();
 #endif
     storageInit();
+    displayLinkTrain();                                 // (after the card's setup: the bus as the game uses it)
     progressInit();
     radioLoadClips();
     if ((g_prog.radio & 0x80) && !(g_prog.radio & 0x60)) {

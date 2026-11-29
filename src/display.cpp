@@ -4,10 +4,14 @@
 #include <string.h>
 #include <stdlib.h>
 #include "mem.h"
+#include "art_splash.h"
+#include "splash_rle.h"
+#include "ui.h"
 #ifndef HOST
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
 #include <driver/gpio.h>
+#include <soc/soc.h>
 #endif
 
 namespace mantis {
@@ -97,13 +101,19 @@ static DisplayRect s_regRects[MAX_RECTS];
 void displaySetRegions(int top, const DisplayRect* r, int n) {
     if (n > MAX_RECTS) { s_regFull = true; return; }                  // (too scattered: the whole screen)
     s_regFull = false; s_regTop = (int16_t)(top < 0 ? 0 : top > DH ? DH : top);
-    s_regN = (uint8_t)n; for (int i = 0; i < n; i++) s_regRects[i] = r[i];
+    s_regN = (uint8_t)n;
+    for (int i = 0; i < n; i++) {                                     // (even x and width: every transfer a whole number of
+        DisplayRect R = r[i];                                         // 32-bit words, which the DMA's burst reads want at 80 MHz)
+        const int x0 = R.x & ~1, x1 = (R.x + R.w + 1) & ~1;
+        R.x = (int16_t)x0; R.w = (int16_t)((x1 > DW ? DW : x1) - x0);
+        s_regRects[i] = R;
+    }
 }
 #ifndef MP_LCD_MHZ
 #define MP_LCD_MHZ 80                                // the LCD write clock (reads keep M5GFX's own, slower read clock)
 #endif
-static constexpr int64_t PIXEL_NS_X16 = 16 * 1000 / MP_LCD_MHZ;   // one pixel (16 bits) on the wire, in ns
-static inline int64_t wireUs(int pixels) { return (int64_t)pixels * PIXEL_NS_X16 / 1000; }
+static int s_lcdMhz = MP_LCD_MHZ;                    // what the link runs at (displayLinkTrain may settle on 40)
+static inline int64_t wireUs(int pixels) { return (int64_t)pixels * 16 / s_lcdMhz; }   // 16 bits a pixel
 static constexpr int64_t STRIP_EARLY_US = 30;        // wake this much before the strip's end (the timer's dispatch)
 static constexpr int64_t STRIP_MIN_SLEEP_US = 80;    // less than this left: just wait it out
 #ifndef HOST
@@ -286,15 +296,63 @@ static void displayWaitIdle() {
 
 // The LCD's clock (GPIO18) and data (GPIO23) on the IO MUX, wired straight to the SPI peripheral (VSPI's own pins).
 // The SD card's setup (SPI.begin with the Core2's MISO on GPIO38, not a VSPI pin) routes them through the GPIO matrix
-// instead, which can't carry 80 MHz: that, not the clock as such, is what had corrupted the picture at 80 MHz. The
-// card works the same on the IO MUX (the same peripheral, the same pins); its MISO input stays on the matrix, where
-// its 25 MHz reads are fine. Done after the card's setup and after every hold of the bus.
+// instead, and resets the peripheral's registers; 80 MHz needs the direct pins. With them, the link's own settings
+// (below). Done after the card's setup, after every hold of the bus, and at the start of every frame.
+// And the pacing, which the faster wire changes too: at 80 MHz the SPI's DMA has to fetch a word from RAM every 400 ns,
+// twice as often as at 40, while the CPU fills the next strip in the same RAM (and the other core and the speaker's DMA
+// use it too); if the DMA falls behind, the SPI repeats or skips words and the rest of the strip lands sideways.
+// serial: the next strip is filled only after this one is off the wire (nothing else in that RAM meanwhile; about
+// 1.5 ms a frame). csToggle: the panel deselected and selected again between blocks, which restarts its serial
+// interface's count of bits, so a slip can't carry on past one block. small: each block sent in pieces of at most
+// 4092 bytes (6 full rows): one DMA descriptor each, so the DMA never stops mid-transfer to fetch the next one (a
+// 16-row strip is three descriptors, at rows 0, 6.4 and 12.8: the pauses where a fast wire runs dry).
+struct LcdLink { uint8_t spiMode, mosiDelay, drive, serial, csToggle, small; };
+static LcdLink s_link = {0, 0, 2, 0, 0, 0};           // (the power-on settings: mode 0, no delay, 20 mA, overlapped, held, whole strips)
 void displayBusPins() {
 #ifndef HOST
     gpio_iomux_out(GPIO_NUM_18, 1, false);            // FUNC 1 of GPIO18: VSPICLK
     gpio_iomux_out(GPIO_NUM_23, 1, false);            // FUNC 1 of GPIO23: VSPID
+    gpio_set_drive_capability(GPIO_NUM_18, (gpio_drive_cap_t)s_link.drive);
+    gpio_set_drive_capability(GPIO_NUM_23, (gpio_drive_cap_t)s_link.drive);
+    volatile uint32_t* ctrl2 = (volatile uint32_t*)(DR_REG_SPI3_BASE + 0x14);   // VSPI's SPI_CTRL2_REG
+    *ctrl2 = (*ctrl2 & ~((3u << 21) | (7u << 23))) | ((uint32_t)(s_link.mosiDelay & 3) << 21);   // MOSI_DELAY_MODE; MOSI_DELAY_NUM 0
 #endif
 }
+#ifndef HOST
+// One block to the LCD: the window commands (CASET, RASET, RAMWR) at 40 MHz, the pixels by DMA at the link's clock.
+// The commands are where 80 MHz goes wrong first: the panel takes each byte as a command or as data by the D/C line,
+// a plain GPIO the CPU sets between bytes, while at 80 MHz a byte is only 100 ns on the wire; a window landing in the
+// wrong place throws a whole block of pixels there, which is the cockpit's chunks (its instrument and side-window
+// rectangles each set a new window; a full-width strip only changes the row). At 40 MHz the commands have twice the
+// margin; they're a dozen bytes a block, so it costs nothing. The bus must be idle (stripWait) when this is called.
+static void sendBlock(int x, int y, int w, int h, const uint16_t* d) {
+    volatile uint32_t* clk = (volatile uint32_t*)(DR_REG_SPI3_BASE + 0x18);   // VSPI's SPI_CLOCK_REG
+    const uint32_t fast = *clk;                                       // (as M5GFX set it at startWrite)
+    const bool slow = s_lcdMhz > 40;
+    if (slow) *clk = 0x00001001u;                                     // 40 MHz: APB / 2 (CLKCNT_N 1, H 0, L 1)
+    M5.Display.setWindow(x, y, x + w - 1, y + h - 1);                 // (CASET, RASET, then RAMWR)
+    M5.Display.waitDMA();                                             // (the commands are out)
+    if (slow) *clk = fast;
+    M5.Display.pushPixelsDMA((const lgfx::swap565_t*)d, (uint32_t)(w * h));
+}
+#endif
+#ifndef HOST
+// One block of a frame, paced as the link wants (see LcdLink). s_firstBlock: set at each startWrite.
+static bool s_firstBlock = true;
+static void stripWait();
+static void pacedSend(int x, int y, int w, int h, const uint16_t* d) {
+    const int per = s_link.small ? (2046 / w > 0 ? 2046 / w : 1) : h;   // rows a piece (small: one descriptor's worth)
+    for (int r = 0; r < h; r += per) {
+        const int n = r + per <= h ? per : h - r;
+        stripWait();                                                  // the piece before is off the wire
+        if (s_link.csToggle && !s_firstBlock) { M5.Display.endWrite(); M5.Display.startWrite(); displayBusPins(); }
+        s_firstBlock = false;
+        sendBlock(x, y + r, w, n, d + r * w);
+        s_dmaEnd = esp_timer_get_time() + wireUs(w * n);              // (it started inside the call: this is never early)
+    }
+    if (s_link.serial) stripWait();                                   // (the next strip fills only once this one is out)
+}
+#endif
 void displayHoldBus() {
 #ifndef HOST
     if (s_dispIdle) xSemaphoreTake(s_dispIdle, portMAX_DELAY);
@@ -326,14 +384,13 @@ static void displayTask(void*) {
         static int64_t writeUs; writeUs = wireUs(packetPixels(*s_pk)) + 1500;   // (+ the strips' filling and the timer's slack)
         M5.Display.startWrite();
         displayBusPins();                                           // (whatever touched the bus last: the IO MUX for 80 MHz)
+        s_firstBlock = true;
         streamPacket(*s_pk, s_strip, false, [](int x, int y0, int w, int h, uint16_t* d) {
             if (first) {                                            // the first strip is filled: now wait for the refresh
                 first = false;
-                if (s_sync) { M5.Display.endWrite(); syncWait(writeUs); M5.Display.startWrite(); displayBusPins(); }
+                if (s_sync) { M5.Display.endWrite(); syncWait(writeUs); M5.Display.startWrite(); displayBusPins(); s_firstBlock = true; }
             }
-            stripWait();                                            // the strip before last is done with this buffer's twin
-            M5.Display.pushImageDMA(x, y0, w, h, (const lgfx::swap565_t*)d);
-            s_dmaEnd = esp_timer_get_time() + wireUs(w * h);        // (it started inside the call: this is never early)
+            pacedSend(x, y0, w, h, d);                              // (after the strip before last is done with this buffer's twin)
         });
         stripWait();
         M5.Display.endWrite();
@@ -345,18 +402,198 @@ static void displayTask(void*) {
 
 bool displayStreaming() { return s_stream; }
 
-void displayInit() {
-#ifndef MP_LEGACY_DISPLAY
+// The boot splash (art_splash.h: 8 colours in runs, splash_rle.h), read straight into the strips and sent the way the
+// frames go: up within a moment of power-on, and up until the first frame replaces it.
+void displaySplash() {
 #ifndef HOST
-    if (auto* panel = M5.Display.getPanel()) {                        // the LCD write clock
+    SplashReader rd(SPLASH_RLE, SPLASH_PAL);
+    displayHoldBus();
+    if (s_stream) {
+        M5.Display.startWrite();
+        displayBusPins();
+        for (int k = 0; k < DH / STRIP; k++) {
+            uint16_t* d = s_strip[k & 1];
+            for (int i = 0; i < DW * STRIP; i++) d[i] = rd.next();
+            M5.Display.waitDMA();                                         // (the strip before is done with the other buffer)
+            sendBlock(0, k * STRIP, DW, STRIP, d);
+        }
+        M5.Display.waitDMA();
+        M5.Display.endWrite();
+    } else {
+        static uint16_t row[DW];
+        for (int y = 0; y < DH; y++) {
+            for (int x = 0; x < DW; x++) row[x] = rd.next();
+            M5.Display.pushImage(0, y, DW, 1, (const lgfx::swap565_t*)row);
+        }
+    }
+    displayReleaseBus();
+#endif
+}
+#ifndef HOST
+// Rows [y0, y1) of the splash put back (16 at a time, through the strips), with up to two labels drawn in: the lime
+// "TESTING THE SPI BUS" above the test band while the link is tested, and the link's clock (LCD 80 MHZ or LCD 40 MHZ)
+// in the bottom-right corner once it's settled. Shown only on the splash: the first frame sends the whole screen over
+// them. The bus held.
+static constexpr int TEST_ROWS = 3 * STRIP, TEST_Y = DH - TEST_ROWS;    // the test band: the splash's bottom rows
+static constexpr int LABEL_Y = TEST_Y - 11;                             // the testing label: just above it
+static void splashRows(int y0, int y1, const char* testing, const char* clock) {
+    SplashReader rd(SPLASH_RLE, SPLASH_PAL);
+    for (int i = 0; i < y0 * DW; i++) rd.next();                       // (the rows above: skipped)
+    for (int y = y0, k = 0; y < y1; y += STRIP, k++) {
+        const int rows = y + STRIP <= y1 ? STRIP : y1 - y;
+        uint16_t* d = s_strip[k & 1];
+        M5.Display.waitDMA();                                         // (the chunk before last is done with this buffer)
+        for (int i = 0; i < rows * DW; i++) d[i] = swap16(rd.next()); // (native order to draw on)
+        if (testing) uiText(d, DW, rows, 4, LABEL_Y + 1 - y, testing, rgb565(170, 255, 40), 1, true);
+        if (clock) uiText(d, DW, rows, DW - uiTextWidth(clock, 1) - 4, DH - 10 - y, clock, rgb565(90, 190, 190), 1, false);
+        for (int i = 0; i < rows * DW; i++) d[i] = swap16(d[i]);       // (back to the LCD's order)
+        sendBlock(0, y, DW, rows, d);
+    }
+    M5.Display.waitDMA();
+}
+#endif
+
+
+#ifndef HOST
+// The write clock and SPI mode, applied (M5GFX works out its dividers when the bus is initialised), then the link's
+// pins and timing on top.
+static void setLcdClock(int mhz, uint8_t spiMode) {
+    if (auto* panel = M5.Display.getPanel()) {
         if (auto* bus = (lgfx::Bus_SPI*)panel->getBus()) {
             auto cfg = bus->config();
-            cfg.freq_write = MP_LCD_MHZ * 1000000;               // (freq_read stays M5GFX's: the panel reads slower)
+            cfg.freq_write = (uint32_t)mhz * 1000000u;                    // (freq_read stays M5GFX's: the panel reads slower)
+            cfg.spi_mode = spiMode;
             bus->config(cfg);
             bus->init();
         }
     }
+    s_lcdMhz = mhz;
     displayBusPins();
+}
+
+// ---- training the link (80 MHz) -----------------------------------------------------------------------------
+// The ILI9342C's serial interface is specified for a 100 ns write cycle (10 MHz); at 80 MHz (12.5 ns) a bit has about
+// 6 ns either side of the edge the panel samples on, and whether the panel gets every bit depends on this board's
+// edges: the pins' drive strength (too weak: slow edges; too strong: ringing on the clock, which the SD slot's stub
+// on the same lines makes worse) and on which edge the ESP32 changes the data. A wrong bit in the pixels shifts what
+// follows it in the block (the window commands, more fragile still, go at 40 MHz: sendBlock). Which settings work isn't something to assume, so at start the game
+// tries them: each writes test strips through exactly the frame path (the two strip buffers, DMA, the bus held),
+// with the other core hammering memory as the game does, and reads them back from the panel at its slow, safe read
+// clock. The first setting that comes back exact three times running is kept; if none does, the LCD runs at 40 MHz
+// (everything that depends on the wire's speed takes it from s_lcdMhz). It uses the splash's bottom 48 rows, under a
+// lime TESTING THE SPI BUS, put back after with the clock it settled on: LCD 80 MHZ or LCD 40 MHZ. Run after the SD card's setup, so the bus is tested as the game will use it.
+static volatile bool s_stressRun = false, s_stressDone = false;
+static void stressTask(void*) {                                       // memory traffic like the drawing core's
+    uint8_t* a = (uint8_t*)heap_caps_malloc(32768, MALLOC_CAP_SPIRAM); uint8_t* b = (uint8_t*)heap_caps_malloc(32768, MALLOC_CAP_SPIRAM);
+    static uint32_t in[4096], in2[4096];                              // (16 KB each, internal RAM)
+    for (int n = 1; s_stressRun; n++) {
+        if (a && b) { memcpy(b, a, 32768); memcpy(a, b, 32768); }
+        for (int i = 0; i < 4096; i++) in[i] = in[i] * 1664525u + 1013904223u;
+        memcpy(in2, in, sizeof in);
+        if (!(n & 15)) vTaskDelay(1);                                     // (the core's idle task still gets its turn)
+    }
+    free(a); free(b);
+    s_stressDone = true;
+    vTaskDelete(nullptr);
+}
+// The test band (the splash's bottom 48 rows, the full width) of test pixels through the frame path, read back, in
+// three strips. Strip 0: random words; strip 1: pixel pairs from a random 2x2-dithered palette, as the game's frames
+// are; strip 2: every bit toggling (0x5555 / 0xAAAA / 0 / FFFF), sent as four blocks each with its own window, as the
+// cockpit's rectangles are. Each strip goes from one of the two strip buffers, the next filling while it's on the wire.
+static constexpr int TW = DW, TH = TEST_ROWS, TX = 0, TY = TEST_Y;
+static inline uint16_t testPixel(int k, int x, int y, const uint16_t* pal, uint32_t& r) {
+    if (k == 0) { r = r * 1664525u + 1013904223u; return (uint16_t)(r >> 8); }
+    if (k == 1) return pal[((x >> 1) * 7 + (y >> 1) * 13 + ((x & 1) << 5)) & 63];
+    static const uint16_t T[4] = {0x5555, 0xAAAA, 0x0000, 0xFFFF}; return T[(x + y) & 3];
+}
+static bool linkTestOnce(uint32_t seed, uint16_t* back) {
+    static uint16_t pal[64];
+    uint32_t r = seed;
+    for (int i = 0; i < 64; i++) { r = r * 1664525u + 1013904223u; pal[i] = (uint16_t)(r >> 8); }
+    const uint32_t rFirst = r;
+    M5.Display.startWrite();
+    displayBusPins();
+    s_firstBlock = true; s_dmaEnd = 0;
+    for (int k = 0; k < 3; k++) {
+        uint16_t* d = s_strip[k & 1];                                     // (filled while the strip before is on the wire,
+        for (int y = 0; y < STRIP; y++) for (int x = 0; x < TW; x++) d[y * TW + x] = testPixel(k, x, y, pal, r);   // unless serial)
+        if (k < 2) pacedSend(TX, TY + k * STRIP, TW, STRIP, d);
+        else for (int q = 0; q < 4; q++) {                                // four blocks, each its own window
+            static uint16_t blk[(TW / 4) * STRIP];
+            stripWait();                                                  // (the block before is done with blk)
+            for (int y = 0; y < STRIP; y++) memcpy(blk + y * (TW / 4), d + y * TW + q * (TW / 4), (TW / 4) * sizeof(uint16_t));
+            pacedSend(TX + q * (TW / 4), TY + k * STRIP, TW / 4, STRIP, blk);
+        }
+    }
+    stripWait();
+    M5.Display.endWrite();
+    M5.Display.readRect(TX, TY, TW, TH, back);
+    // compared with what was sent; the read-back's byte order is taken as whichever matches (one must, exactly)
+    r = rFirst;
+    int badA = 0, badB = 0;
+    for (int k = 0; k < 3; k++) for (int y = 0; y < STRIP; y++) for (int x = 0; x < TW; x++) {
+        const uint16_t v = testPixel(k, x, y, pal, r), got = back[(k * STRIP + y) * TW + x];
+        badA += got != v; badB += got != swap16(v);
+    }
+    return badA == 0 || badB == 0;
+}
+void displayLinkTrain() {
+    if (!s_stream) return;
+    if (MP_LCD_MHZ < 80) {                                            // (built for 40: nothing to find, just the label)
+        displayHoldBus(); M5.Display.startWrite(); displayBusPins();
+        splashRows(TY, DH, nullptr, "LCD 40 MHZ");
+        M5.Display.endWrite(); displayReleaseBus();
+        return;
+    }
+    uint16_t* back = (uint16_t*)heap_caps_malloc(TW * TH * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+    if (!back) return;
+    displayHoldBus();
+    M5.Display.startWrite(); displayBusPins();
+    splashRows(LABEL_Y, TY, "TESTING THE SPI BUS", nullptr);         // (the label over the band it's about to use)
+    M5.Display.endWrite();
+    s_stressRun = true; s_stressDone = false;
+    xTaskCreatePinnedToCore(stressTask, "lcdtrain", 3072, nullptr, 1, nullptr, 0);
+    // the settings in the order tried: each wiring setting (as it powers up first, then the drive strengths, the data
+    // edge, mode 3) with each pacing (below). Up to 136 settings; one that fails stops at its first pass (about 25 ms),
+    // so about 3.5 s if none holds; the first that holds ends it.
+    static const uint8_t WIRE[][3] = {
+        {0, 0, 2}, {0, 0, 1}, {0, 0, 3}, {0, 0, 0},
+        {0, 1, 2}, {0, 2, 2}, {0, 3, 2}, {0, 1, 1}, {0, 2, 1}, {0, 3, 1}, {0, 1, 3}, {0, 2, 3},
+        {3, 0, 2}, {3, 0, 1}, {3, 1, 2}, {3, 2, 2}, {3, 0, 3},
+    };
+    // (serial, csToggle, small): whole strips overlapped first, then each change alone, then the pairs, then all three
+    static const uint8_t PACE[][3] = {{0, 0, 0}, {0, 0, 1}, {1, 0, 0}, {0, 1, 0}, {1, 0, 1}, {0, 1, 1}, {1, 1, 0}, {1, 1, 1}};
+    bool found = false;
+    for (const auto& W : WIRE) {
+        for (const auto& Pc : PACE) {
+            const LcdLink L = {W[0], W[1], W[2], Pc[0], Pc[1], Pc[2]};
+            s_link = L;
+            setLcdClock(80, L.spiMode);
+            bool ok = true;
+            for (int rep = 0; rep < 3 && ok; rep++) ok = linkTestOnce(0x9E3779B9u * (rep + 1) + L.drive * 31 + L.mosiDelay * 7 + L.spiMode + L.serial * 3 + L.csToggle * 5 + L.small * 11, back);
+            if (ok) { found = true; break; }
+        }
+        if (found) break;
+    }
+    if (!found) { s_link = {0, 0, 2, 0, 0, 0}; setLcdClock(40, 0); }         // (no setting holds at 80: the LCD at 40 MHz)
+    s_stressRun = false;
+    while (!s_stressDone) vTaskDelay(1);
+    free(back);
+    M5.Display.startWrite();                                          // the splash's bottom back, with the link's clock
+    displayBusPins();
+    splashRows(LABEL_Y, DH, nullptr, s_lcdMhz >= 80 ? "LCD 80 MHZ" : "LCD 40 MHZ");
+    M5.Display.endWrite();
+    displayReleaseBus();
+}
+#else
+void displayLinkTrain() {}
+#endif
+
+void displayInit() {
+
+#ifndef MP_LEGACY_DISPLAY
+#ifndef HOST
+    setLcdClock(MP_LCD_MHZ, s_link.spiMode);                          // the LCD write clock
     syncCalibrate();                                                  // the panel's refresh (before the screen task starts)
 #endif
     s_strip[0] = stripAlloc(); s_strip[1] = stripAlloc();

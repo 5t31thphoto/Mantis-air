@@ -553,6 +553,31 @@ static void panelFighter(const Inst& I) {
     restore(55, 192, 66, 204); lamp(60, 198, 3, (v.stall > 0.5f || (v.hull >= 0.f && v.hull < 0.35f)) && ((int)(I.t * 5.f) & 1), C_RED);
 }
 
+// ---------------------------------------------------------------------------- the centre messages
+// The toasts (the centre message and its second line), MANTIS AERO by the hangar and STALL: in the cockpit they're
+// drawn last, on top of its art (in the world's layer the frame's struts would cut through them), at the size they
+// have in the other views (the 3x5 font at twice the world's pixels), outlined. Where last frame's were, the art is
+// put back first.
+static DisplayRect s_msgPrev[4]; static int s_nMsgPrev = 0;
+static void centreText(int y, const char* s, uint16_t c, int sc, DisplayRect* out, int& n) {
+    const int w = font3Width(s, sc), x = OW / 2 - w / 2;
+    text(x, y, s, c, sc, rgb(10, 12, 24));
+    out[n++] = {(int16_t)(x - 2), (int16_t)(y - 2), (int16_t)(w + 4), (int16_t)(5 * sc + 4)};
+    dirty(x - 2, y - 2, x + w + 2, y + 5 * sc + 2);
+}
+static void messages(const Inst& I, float t) {
+    const ViewInfo& v = *I.v;
+    for (int i = 0; i < s_nMsgPrev; i++) { const DisplayRect& r = s_msgPrev[i]; restore(r.x, r.y, r.x + r.w, r.y + r.h); }
+    s_nMsgPrev = 0;
+    noclip();
+    if (v.msg && v.msgA > 0.05f) {                                    // (the world's y 30 and 38, doubled)
+        centreText(60, v.msg, rgb(255, 255, 255), 2, s_msgPrev, s_nMsgPrev);
+        if (v.sub) centreText(76, v.sub, rgb(255, 196, 60), 2, s_msgPrev, s_nMsgPrev);
+    }
+    if (v.hangarA > 0.05f) centreText(92, "MANTIS AERO", rgb(255, 196, 60), 2, s_msgPrev, s_nMsgPrev);
+    if (v.stall > 0.5f && ((int)(t * 6.f) & 1)) centreText(104, "STALL", rgb(255, 70, 60), 4, s_msgPrev, s_nMsgPrev);
+}
+
 // ---------------------------------------------------------------------------- each frame
 void cockpitDraw(const ViewInfo& v, const CockpitLight& L, float t, float wayRel, bool wayOn) {
     const int a = v.aircraft & 3;
@@ -570,6 +595,7 @@ void cockpitDraw(const ViewInfo& v, const CockpitLight& L, float t, float wayRel
         overlayEnable(true);
         overlayAllRows();                                // (the radio and the HUD draw in rows the art leaves clear)
         s_gen = overlayGeneration();
+        s_nMsgPrev = 0;                                  // (the art is whole again: nothing to put back)
     }
     instrumentColours(L);
     noclip();
@@ -583,6 +609,7 @@ void cockpitDraw(const ViewInfo& v, const CockpitLight& L, float t, float wayRel
     throttleLever(I);
     towerButton(I);
     radioStrip(I, a);
+    messages(I, t);                                      // (last: on top of everything)
     // what the display sends: the world's rows and windows, and what changed on the panel below them
     if (!s_dirtyAll) {
         DisplayRect r[32]; int n = 0;
