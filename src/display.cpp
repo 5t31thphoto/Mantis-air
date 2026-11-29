@@ -166,7 +166,8 @@ static int readScanline() {
 // refreshes) is kept. None does: no sync, frames go out as before.
 static void syncCalibrate() {
     s_sync = false; s_gtsShift = -1;
-    static uint32_t raw[320]; static int64_t at[320];
+    uint32_t* raw = (uint32_t*)malloc(320 * sizeof(uint32_t)); int64_t* at = (int64_t*)malloc(320 * sizeof(int64_t));   // (only now)
+    if (!raw || !at) { free(raw); free(at); return; }
     const int64_t start = esp_timer_get_time();
     int n = 0;
     while (n < 320 && esp_timer_get_time() - start < 100000) { at[n] = esp_timer_get_time(); raw[n++] = readScanRaw(); delayMicroseconds(250); }   // (a little over two refreshes at the slowest)
@@ -187,8 +188,9 @@ static void syncCalibrate() {
         const int64_t period = (t2 - t0) / 2;
         if (period < 6000 || period > 40000) continue;
         s_gtsShift = sh; s_scanLines = maxL + 1; s_scanUs = period; s_sync = true;
-        return;
+        break;
     }
+    free(raw); free(at);
 }
 // Wait until the refresh has just passed our first row (or, for a refresh slower than our write, is just about to
 // reach it). writeUs: how long this frame's write will take.
@@ -485,14 +487,14 @@ static void setLcdClock(int mhz, uint8_t spiMode) {
 static volatile bool s_stressRun = false, s_stressDone = false;
 static void stressTask(void*) {                                       // memory traffic like the drawing core's
     uint8_t* a = (uint8_t*)heap_caps_malloc(32768, MALLOC_CAP_SPIRAM); uint8_t* b = (uint8_t*)heap_caps_malloc(32768, MALLOC_CAP_SPIRAM);
-    static uint32_t in[4096], in2[4096];                              // (16 KB each, internal RAM)
+    uint32_t* in = (uint32_t*)heap_caps_malloc(16384, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);    // (internal RAM, from the
+    uint32_t* in2 = (uint32_t*)heap_caps_malloc(16384, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);   // heap: only while testing)
     for (int n = 1; s_stressRun; n++) {
         if (a && b) { memcpy(b, a, 32768); memcpy(a, b, 32768); }
-        for (int i = 0; i < 4096; i++) in[i] = in[i] * 1664525u + 1013904223u;
-        memcpy(in2, in, sizeof in);
+        if (in && in2) { for (int i = 0; i < 4096; i++) in[i] = in[i] * 1664525u + 1013904223u; memcpy(in2, in, 16384); }
         if (!(n & 15)) vTaskDelay(1);                                     // (the core's idle task still gets its turn)
     }
-    free(a); free(b);
+    free(a); free(b); free(in); free(in2);
     s_stressDone = true;
     vTaskDelete(nullptr);
 }
@@ -506,6 +508,7 @@ static inline uint16_t testPixel(int k, int x, int y, const uint16_t* pal, uint3
     if (k == 1) return pal[((x >> 1) * 7 + (y >> 1) * 13 + ((x & 1) << 5)) & 63];
     static const uint16_t T[4] = {0x5555, 0xAAAA, 0x0000, 0xFFFF}; return T[(x + y) & 3];
 }
+static uint16_t* s_testBlk = nullptr;
 static bool linkTestOnce(uint32_t seed, uint16_t* back) {
     static uint16_t pal[64];
     uint32_t r = seed;
@@ -519,7 +522,7 @@ static bool linkTestOnce(uint32_t seed, uint16_t* back) {
         for (int y = 0; y < STRIP; y++) for (int x = 0; x < TW; x++) d[y * TW + x] = testPixel(k, x, y, pal, r);   // unless serial)
         if (k < 2) pacedSend(TX, TY + k * STRIP, TW, STRIP, d);
         else for (int q = 0; q < 4; q++) {                                // four blocks, each its own window
-            static uint16_t blk[(TW / 4) * STRIP];
+            uint16_t* blk = s_testBlk;                                    // (DMA-capable, from the heap while testing)
             stripWait();                                                  // (the block before is done with blk)
             for (int y = 0; y < STRIP; y++) memcpy(blk + y * (TW / 4), d + y * TW + q * (TW / 4), (TW / 4) * sizeof(uint16_t));
             pacedSend(TX + q * (TW / 4), TY + k * STRIP, TW / 4, STRIP, blk);
@@ -546,7 +549,8 @@ void displayLinkTrain() {
         return;
     }
     uint16_t* back = (uint16_t*)heap_caps_malloc(TW * TH * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
-    if (!back) return;
+    s_testBlk = (uint16_t*)heap_caps_malloc((TW / 4) * STRIP * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    if (!back || !s_testBlk) { free(back); free(s_testBlk); s_testBlk = nullptr; return; }
     displayHoldBus();
     M5.Display.startWrite(); displayBusPins();
     splashRows(LABEL_Y, TY, "TESTING THE SPI BUS", nullptr);         // (the label over the band it's about to use)
@@ -578,7 +582,7 @@ void displayLinkTrain() {
     if (!found) { s_link = {0, 0, 2, 0, 0, 0}; setLcdClock(40, 0); }         // (no setting holds at 80: the LCD at 40 MHz)
     s_stressRun = false;
     while (!s_stressDone) vTaskDelay(1);
-    free(back);
+    free(back); free(s_testBlk); s_testBlk = nullptr;
     M5.Display.startWrite();                                          // the splash's bottom back, with the link's clock
     displayBusPins();
     splashRows(LABEL_Y, DH, nullptr, s_lcdMhz >= 80 ? "LCD 80 MHZ" : "LCD 40 MHZ");
